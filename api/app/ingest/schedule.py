@@ -36,10 +36,13 @@ def _refresh_embeddings() -> None:
 
 
 async def _once(budget_seconds: int | None = None) -> None:
-    """One refresh of every board (or as many as `budget_seconds` allows), then new
-    embeddings. Refuses to start while another run is in flight (runlock), the same rule
-    POST /admin/ingest applies, and stamps a crash on the run row instead of leaving it
-    open (an open row blocks the Render trigger for two hours)."""
+    """Upsert the company registry (companies.seed.json), then one refresh of every board
+    (or as many as `budget_seconds` allows), then new embeddings. The API on Render does not
+    seed at boot (SEED_ON_STARTUP), so this run, which has the database awake anyway, is how
+    companies added to the file reach production. Refuses to start while another run is in
+    flight (runlock), the same rule POST /admin/ingest applies, and stamps a crash on the run
+    row instead of leaving it open (an open row blocks the Render trigger for two hours)."""
+    from .registry import seed_companies_if_empty
     from .runlock import close_crashed_run, open_run
 
     session = get_session()
@@ -51,6 +54,9 @@ async def _once(budget_seconds: int | None = None) -> None:
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 print(f"::warning::{msg}")  # visible on the workflow run, not just the log
             return
+        # Before this run's row exists: a failed seed fails the job (GitHub emails the owner)
+        # without stamping a crash on some older open row.
+        log.info("registry seed: %d companies added or changed", seed_companies_if_empty(session))
         try:
             run = await run_ingest(session, budget_seconds=budget_seconds)  # alerts inside
         except BaseException as exc:
