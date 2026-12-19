@@ -23,18 +23,46 @@ from app.routers.notifications import router as notif_router  # noqa: E402
 from app.routers.interactions import router as interactions_router  # noqa: E402
 from app.routers.admin import router as admin_router  # noqa: E402
 
+_SWITCH_ON = frozenset({"1", "true", "yes", "on"})
+_SWITCH_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def _seed_on_startup() -> bool:
+    """SEED_ON_STARTUP: whether startup upserts companies.seed.json into the database.
+
+    An explicit value always wins (1/true/yes/on or 0/false/no/off). Unset or empty, it is on
+    for local development and off on Render, which sets RENDER on every service: Render spins
+    the free instance down when idle, and a seed on each cold boot woke Neon (billed compute)
+    even when the request was only /health. Production gets new companies from the daily
+    refresh instead (python -m app.ingest.schedule --once seeds before it ingests).
+    """
+    value = os.getenv("SEED_ON_STARTUP", "").strip().lower()
+    if value in _SWITCH_ON:
+        return True
+    if value in _SWITCH_OFF:
+        return False
+    if value:
+        logging.getLogger(__name__).warning(
+            "SEED_ON_STARTUP is not one of 1/0/true/false/yes/no/on/off; using the default"
+        )
+    return not os.getenv("RENDER")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Seeding is a convenience for empty databases. If the database is unreachable at boot
-    # (for example a suspended free-tier compute), start anyway so /health passes and the
-    # deploy goes live; data routes recover on their own once the database is back.
-    session = get_session()
-    try:
-        seed_companies_if_empty(session)
-    except Exception as exc:  # noqa: BLE001 - never block startup on the seed step
-        logging.getLogger(__name__).warning("startup seed skipped: %s", type(exc).__name__)
-    finally:
-        session.close()
+    # Seeding is a convenience for empty local databases, and it is the only database work
+    # at startup: with it off (the default on Render) the process boots without opening a
+    # connection. If the database is unreachable at boot (for example a suspended free-tier
+    # compute), start anyway so /health passes and the deploy goes live; data routes recover
+    # on their own once the database is back.
+    if _seed_on_startup():
+        session = get_session()
+        try:
+            seed_companies_if_empty(session)
+        except Exception as exc:  # noqa: BLE001 - never block startup on the seed step
+            logging.getLogger(__name__).warning("startup seed skipped: %s", type(exc).__name__)
+        finally:
+            session.close()
     yield
 
 
@@ -90,9 +118,10 @@ async def security_headers(request, call_next):
 @app.get("/health")
 async def health() -> dict:
     """Cheap, DB-free liveness probe for the external keep-warm pinger (cron-job.org).
-    Deliberately touches nothing so hitting it every ~5 min wakes the Render instance
-    without any query load. async so it runs on the event loop and still answers when every
-    threadpool worker is stuck waiting on a slow database."""
+    It never touches the database, and on Render neither does startup (SEED_ON_STARTUP is off
+    there), so hitting it every ~5 min keeps the Render instance warm without waking Neon,
+    even when the ping is what cold-starts the instance. async so it runs on the event loop
+    and still answers when every threadpool worker is stuck waiting on a slow database."""
     return {"status": "ok"}
 
 

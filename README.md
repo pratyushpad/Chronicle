@@ -196,7 +196,7 @@ cp .env.example .env                # set DATABASE_URL + INTERNAL_API_SECRET
 pip install --require-hashes -r requirements-dev.lock && pip install --no-deps -e .
 python -m app.ml.download           # fetch the ONNX embedding model (~23 MB, one-time)
 python -m alembic upgrade head
-uvicorn app.main:app --reload --port 8000   # stays in the foreground
+uvicorn app.main:app --reload --port 8000   # stays in the foreground; seeds the company registry at startup (SEED_ON_STARTUP)
 
 # 3. Ingest, in a second terminal (populates the registry with real job data)
 cd api && source .venv/bin/activate
@@ -280,6 +280,8 @@ fires reliably); the `.github/workflows/keep-warm.yml` GitHub Action is a backup
 GitHub scheduled crons drop fires on low-activity repos. To set it up: create a cron-job.org
 job, method GET, URL `https://<api-host>/health`, every 5 minutes. The frontend also shows
 skeletons and retries once on timeout, so a cold start never renders a blank screen.
+`/health` never touches the database, and on Render neither does startup (see Registry seed),
+so neither a ping nor the cold start it triggers wakes Neon.
 
 **Auto-refresh (twice a day).** `.github/workflows/ingest-actions.yml` runs
 `python -m app.ingest.schedule --once` on a GitHub Actions runner at 04:17 and 16:17 UTC: it
@@ -290,6 +292,16 @@ scheduled runs a few hours late). Render's free 512 MB box is
 too small for a full pass: `.github/workflows/ingest.yml` asks the Render API for a 600-second
 slice, which reaches only a few dozen boards, so on its own a full pass takes about two weeks.
 The site shows how recently boards were checked (`/meta` → `freshness`).
+
+**Registry seed.** Every `python -m app.ingest.schedule --once` run (the GitHub Actions
+refresh) first upserts `api/companies.seed.json` into the `companies` table, so a company
+added to the file reaches production with the next run. Rows whose name, careers URL and
+industry are unchanged are skipped rather than rewritten, and `active` is never overwritten
+(runtime deactivations stick). The API seeds at startup only where `SEED_ON_STARTUP` allows:
+on by default for local development, off when `RENDER` is set (Render sets it on every
+service), because every cold start of the free instance would otherwise wake Neon. An
+explicit `SEED_ON_STARTUP=1` or `0` always wins. The `ingest.yml` fallback
+(`POST /admin/ingest` on Render) does not seed.
 
 **Keepalive.** GitHub turns off scheduled workflows in a public repo after 60 days without
 activity. `.github/workflows/keepalive.yml` runs weekly and re-enables every scheduled
